@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from target_australia import api, parsers as P, refs  # noqa: E402
+from scraper_utils.testing import hosted_only
 
 FX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -37,8 +38,11 @@ def fixture(name):
     ("w1521109", "W1521109"),
     ("P73493297", "P73493297"),
     ("5000322001FL_amber", "5000322001FL_amber"),
-    ("W220MILAHRFL1", "W220MILAHRFL1"),          # alphanumeric base a listing returns
-    ("w220milahrfl1", "W220MILAHRFL1"),
+    ("W220MILAHRFL1", "W220MILAHRFL1"),          # alphanumeric bases a listing returns,
+    ("Wgacbt", "Wgacbt"),                        # case kept after the prefix (the site's
+    ("wgacbt", "Wgacbt"),                        # /p/ route is case-sensitive for them)
+    ("WSENNABATHTOWELS", "WSENNABATHTOWELS"),
+    ("https://www.target.com.au/p/grandeur-australian-cotton-bath-towel/Wgacbt", "Wgacbt"),
     ("https://www.target.com.au/p/arlo-stonewash-sheet-set/1521109_white", "1521109_white"),
     ("https://www.target.com.au/p/63681024?x=1", "63681024"),
     ("www.target.com.au/p/some-slug/W1521109", "W1521109"),
@@ -48,7 +52,7 @@ def test_resolve_product(value, expected):
 
 
 @pytest.mark.parametrize("value", ["", "sheet set", "https://example.com/p/63681024",
-                                   "https://www.target.com.au/c/toys/W138532", "abc", "Wonder"])
+                                   "https://www.target.com.au/c/toys/W138532", "abc", "W12"])
 def test_resolve_product_rejects(value):
     with pytest.raises(ValueError):
         refs.resolve_product(value)
@@ -559,6 +563,114 @@ def test_brand_page_redirected_off_b_is_not_found(monkeypatch):
     with pytest.raises(fetch.TargetNotFound):
         fetch.fetch_brand_page("lego")
     assert fetch._fallback_until == 0.0     # not a block: no residential cooldown
+
+
+# ---- egress: direct -> the Sydney gateway exit -> residential AU ---------------------
+
+@hosted_only
+def test_block_fallback_walks_gateway_then_residential(monkeypatch):
+    import config
+    from target_australia import fetch
+    monkeypatch.setattr(config, "TARGET_AUSTRALIA_EXIT", "direct")
+    monkeypatch.setattr(config, "TARGET_AUSTRALIA_FALLBACK_EXIT", "gateway:au")
+    monkeypatch.setattr(config, "TARGET_AUSTRALIA_FALLBACK_COUNTRY", "au")
+    monkeypatch.setattr(config, "RETRY_BACKOFF", 0)
+    monkeypatch.setattr(config, "MAX_RETRIES", 3)
+    monkeypatch.setattr(config, "residential_proxy", lambda country, states=None: f"http://resi-{country}:1")
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)
+    monkeypatch.setattr(fetch, "_fallback_step", 1)
+    assert config.target_australia_fallback_exits() == ["gateway:au", "au"]
+    assert config.target_australia_fallback_proxy() == "gateway:au"
+    assert config.target_australia_fallback_proxy(2) == "http://resi-au:1"
+
+    exits, answers, languages = [], {}, {}
+
+    class Resp:
+        def __init__(self, status):
+            self.status_code, self.text, self.url = status, "<html><title>Stores</title>ok</html>", "https://www.target.com.au/x"
+            self.headers = {"content-type": "text/html"}
+
+    class Sess:
+        def __init__(self, exit):
+            self.exit, self.headers = exit, {}
+
+        def get(self, url, **kw):
+            exits.append(self.exit)
+            languages[self.exit] = self.headers["accept-language"]
+            status = answers.get(self.exit, 200)
+            if isinstance(status, Exception):
+                raise status
+            return Resp(status)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fetch.egress, "new_session", lambda exit, impersonate=None: Sess(exit))
+    fetch._drop_session()
+    ok = Resp(200).text
+    # healthy: the pod's own IP, no fallback
+    assert fetch.fetch_page("/x", "x") == ok and exits == [None]
+    # the own IP is refused: the retry and the next calls ride the gateway, announcing Australian English
+    del exits[:]
+    answers[None] = 403
+    assert fetch.fetch_page("/x", "x") == ok and exits == [None, "gateway:au"]
+    assert fetch.fetch_page("/x", "x") == ok and exits[-1] == "gateway:au" and fetch._fallback_step == 1
+    assert languages["gateway:au"].startswith("en-AU") and not languages[None].startswith("en-AU")
+    # the gateway fails without a refusal: the call's last retry rides residential, the next call the gateway again
+    del exits[:]
+    answers["gateway:au"] = RuntimeError("gateway timeout")
+    assert fetch.fetch_page("/x", "x") == ok and exits == ["gateway:au", "gateway:au", "http://resi-au:1"]
+    assert fetch._fallback_step == 1
+    # ... and a refusal of that borrowed residential exit does not move the sessions off the gateway
+    del exits[:]
+    answers["http://resi-au:1"] = 403
+    with pytest.raises(fetch.TargetBlocked):
+        fetch.fetch_page("/x", "x")
+    assert exits == ["gateway:au", "gateway:au", "http://resi-au:1"] and fetch._fallback_step == 1
+    del answers["http://resi-au:1"]
+    # the gateway is refused: residential for the cooldown
+    del exits[:]
+    answers["gateway:au"] = 429
+    assert fetch.fetch_page("/x", "x") == ok and exits == ["gateway:au", "http://resi-au:1"]
+    assert fetch.fetch_page("/x", "x") == ok and exits[-1] == "http://resi-au:1" and fetch._fallback_step == 2
+    # the cooldown over: back on the own IP
+    del exits[:]
+    answers.clear()
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)
+    assert fetch.fetch_page("/x", "x") == ok and exits == [None]
+    fetch._drop_session()
+    # no gateway configured: straight to residential, as before 2026-11-11
+    monkeypatch.setattr(config, "TARGET_AUSTRALIA_FALLBACK_EXIT", None)
+    monkeypatch.setattr(fetch, "_fallback_step", 1)
+    del exits[:]
+    answers[None] = 403
+    assert fetch.fetch_page("/x", "x") == ok and exits == [None, "http://resi-au:1"]
+    fetch._drop_session()
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)
+    # the main knob on the gateway (how it was tested): every session rides it, a block starts no cooldown
+    monkeypatch.setattr(config, "TARGET_AUSTRALIA_EXIT", "gateway:au")
+    del exits[:]
+    answers.clear()
+    assert config.target_australia_proxy() == "gateway:au"
+    assert fetch.fetch_page("/x", "x") == ok and exits == ["gateway:au"]
+    fetch._drop_session()
+
+
+def test_fetch_page_falls_back_to_the_cards_sku(monkeypatch):
+    from target_australia import fetch
+    page = fixture("product_sku_63681024.next.json")
+
+    def fetch_page(code):
+        if code == "63681024":
+            return page
+        raise fetch.TargetNotFound(f"product {code} not found")
+
+    monkeypatch.setattr(api, "fetch_product_page", fetch_page)
+    monkeypatch.setattr(api, "_card", lambda code: {"id": "W1521109", "variation_id": "63681024"})
+    assert api._fetch_page("WGACBT")["id"] == "63681024"   # no page as typed -> the SKU's page
+    monkeypatch.setattr(api, "_card", lambda code: None)
+    with pytest.raises(fetch.TargetNotFound):
+        api._fetch_page("WGACBT")
 
 
 def test_brand_slug_of():

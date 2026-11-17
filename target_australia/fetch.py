@@ -1,12 +1,17 @@
 """Target Australia transport: plain curl_cffi with browser-impersonated
 TLS. No browser, no cookies, no login. Egress: the pod's own IP
-(config.target_australia_proxy(), knob TARGET_AUSTRALIA_EXIT = direct),
-with an Australian residential exit for TARGET_AUSTRALIA_BLOCK_COOLDOWN
-seconds after a block (pod probe 2026-10-28: the pod's own Google Cloud
-IP is 200 on every surface; Akamai refuses www.target.com.au per IP on
-1 of 2 datacenter exits; AU residential 2/2 — table in config.py). A
-retryable failure drops the thread's session, so the retry rides a fresh
-exit.
+(config.target_australia_proxy(), knob TARGET_AUSTRALIA_EXIT = direct).
+A block moves the sessions one fallback step down for
+TARGET_AUSTRALIA_BLOCK_COOLDOWN seconds: since 2026-11-11 first to the
+Sydney gateway (config.TARGET_AUSTRALIA_FALLBACK_EXIT = "gateway:au",
+exit_gateway.py: a fresh gateway address on nearly every request; the numbers
+are in config.py's block), and only when that is refused too to an
+Australian residential exit (TARGET_AUSTRALIA_FALLBACK_COUNTRY). A call the
+gateway keeps failing makes its LAST retry on the residential exit, for
+that call only. (Pod probe 2026-10-28: the pod's own Google Cloud IP is
+200 on every surface; Akamai refuses www.target.com.au per IP on 1 of 2
+datacenter exits; AU residential 2/2 — table in config.py.) A retryable
+failure drops the thread's session, so the retry rides a fresh exit.
 
 Five upstream hosts, all open to curl_cffi (research 2026-10-28):
 
@@ -39,7 +44,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   TargetBadRequest     upstream 400                        — never retried
   TargetNotFound       404 / unknown id                    — never retried
 """
-import json
+import fastjson
 import os
 import re
 import sys
@@ -55,6 +60,8 @@ import config
 import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 from target_australia.refs import SITE
+from scraper_utils.pages import page_title as _page_title
+from scraper_utils import ladder, sessions
 
 IMPERSONATE = "chrome"
 PAGE_TIMEOUT = 40      # listing pages are ~1 MB
@@ -107,65 +114,100 @@ _local = threading.local()
 # Process-wide: after a block on the direct tier every new session rides the
 # fallback exit (config.target_australia_fallback_proxy()) until this instant.
 _fallback_until = 0.0
+_fallback_step = 1              # which fallback exit serves while the cooldown runs (1 = the first)
 _fallback_lock = threading.Lock()
 
 
-def _proxy():
+def _gateway_step(step):
+    """True when fallback step `step` is the gateway exit with another exit
+    configured behind it."""
+    exits = config.target_australia_fallback_exits()
+    return 0 < step < len(exits) and bool(config.gateway_exit(exits[step - 1]))
+
+
+def _step():
+    """The fallback step a session built NOW rides: 0 = the configured exit
+    (direct), 1, 2 = config.target_australia_fallback_proxy(step) while the
+    cooldown runs; one step past the gateway for the last retry of a call
+    (_retrying)."""
+    return ladder.current_step(_fallback_step, _fallback_until, _local, _gateway_step)
+
+
+def _proxy(step=None):
     """The exit for a new session: config.target_australia_proxy() (direct
-    by default), or the AU residential fallback while a block cooldown runs."""
+    by default), or the fallback exit of the running step while a block
+    cooldown runs (the Sydney gateway exit, then AU residential)."""
     proxy = config.target_australia_proxy()
-    if proxy is None and time.time() < _fallback_until:
-        proxy = config.target_australia_fallback_proxy()
+    if proxy is None:
+        step = _step() if step is None else step
+        proxy = config.target_australia_fallback_proxy(step) if step else None
     return proxy
 
 
 def _session():
     sess = getattr(_local, "session", None)
+    step = _step()
+    if sess is not None and getattr(sess, "_target_step", 0) != step:
+        # 2026-11-11: a session follows its step. Before, a thread that took
+        # the fallback exit during a cooldown stayed on it until that failed.
+        _drop_session()
+        sess = None
     if sess is None:
-        from curl_cffi import requests as curl_requests
-        proxy = _proxy()
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
-        sess.headers["accept-language"] = egress.accept_language(proxy)
+        proxy = _proxy(step)
+        # None (direct), a proxy URL, or the gateway exit ("gateway:au")
+        sess = egress.new_session(proxy, impersonate=IMPERSONATE)
+        sess.headers["accept-language"] = egress.accept_language(proxy, country=egress.gateway_country(proxy))
+        sess._target_step = step
         _local.session = sess
     return sess
 
 
 def _drop_session(blocked=False):
     """Close the thread's session so the retry rides a fresh exit; a block on
-    the direct tier also starts the residential fallback cooldown."""
-    global _fallback_until
+    the direct tier also moves new sessions one fallback step down for a
+    cooldown (direct -> the gateway exit -> residential; on the last step
+    they stay there, each on a fresh exit)."""
+    global _fallback_until, _fallback_step
     sess = getattr(_local, "session", None)
     _local.session = None
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
-    if blocked and config.target_australia_proxy() is None:
+    sessions.close_quietly(sess)
+    exits = config.target_australia_fallback_exits()
+    if blocked and exits and config.target_australia_proxy() is None:
+        own = getattr(sess, "_target_step", _step())
+        step = min(own + 1, len(exits))
         with _fallback_lock:
+            # a refusal of the LAST exit names no step behind it: the residential
+            # exit a call borrowed for its last retry must not pull the sessions
+            # off the gateway step, which was not refused
+            if time.time() >= _fallback_until or (step > _fallback_step and own < len(exits)):
+                _fallback_step = step
             _fallback_until = max(_fallback_until, time.time() + config.TARGET_AUSTRALIA_BLOCK_COOLDOWN)
+        if len(exits) > 1:      # how often each step is refused is the number to watch
+            print(f"target-australia: exit refused, sessions on fallback step {_fallback_step} "
+                  f"({exits[_fallback_step - 1]}) for {config.TARGET_AUSTRALIA_BLOCK_COOLDOWN} s")
 
 
 def _retrying(fn):
     """Run fn() under the shared retry policy (TargetUpstreamError only;
-    NotFound / BadRequest surface immediately)."""
+    NotFound / BadRequest surface immediately). While the sessions are on
+    the gateway exit step the LAST retry of a call rides the next step (the
+    residential exit), for that call only: a gateway failure then costs
+    latency, not the call."""
     last = None
-    for attempt in range(1, config.MAX_RETRIES + 1):
-        try:
-            return fn()
-        except TargetUpstreamError as e:
-            last = e
-            _drop_session(blocked=isinstance(e, TargetBlocked))
-            if attempt < config.MAX_RETRIES:
-                time.sleep(config.RETRY_BACKOFF * attempt)
-    raise last
-
-
-def _page_title(text):
-    match = _TITLE_RE.search(text or "")
-    return match.group(1).strip() if match else ""
+    _local.past_gateway = False
+    try:
+        for attempt in range(1, config.MAX_RETRIES + 1):
+            try:
+                return fn()
+            except TargetUpstreamError as e:
+                last = e
+                _drop_session(blocked=isinstance(e, TargetBlocked))
+                if attempt < config.MAX_RETRIES:
+                    _local.past_gateway = attempt + 1 == config.MAX_RETRIES     # read by _step() for the session built next
+                    time.sleep(config.RETRY_BACKOFF * attempt)
+        raise last
+    finally:
+        _local.past_gateway = False     # _session() rebuilds on the thread's own step for the next call
 
 
 def _looks_blocked(text):
@@ -228,7 +270,7 @@ def next_data(html, label):
     if not match:
         raise TargetBlocked(f"no page data in {label}")
     try:
-        data = json.loads(match.group(1))
+        data = fastjson.loads(match.group(1))
     except ValueError:
         raise TargetUpstreamError(f"unreadable page data in {label}")
     if data.get("page") == "/404":

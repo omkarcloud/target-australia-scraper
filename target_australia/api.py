@@ -121,7 +121,19 @@ def products_autocomplete(**data):
 # ---- the shared product record ---------------------------------------------------
 
 def _fetch_page(product):
-    record = parsers.parse_product(fetch_product_page(product), product)
+    """The /p/<code> page record. A code the site serves no page for as typed
+    (letter bases are case-sensitive: /p/Wgacbt, never /p/WGACBT; a new
+    product's base page can 404 for a while) falls back to the page of the
+    SKU the search engine lists under it."""
+    try:
+        record = parsers.parse_product(fetch_product_page(product), product)
+    except NotFound:
+        record = None
+    if record is None:
+        card = _card(product)
+        sku = card["variation_id"] if card else None
+        if sku and sku != product:
+            record = parsers.parse_product(fetch_product_page(sku), sku)
     if record is None:
         raise TargetNotFound(f"product {product} not found")
     return record

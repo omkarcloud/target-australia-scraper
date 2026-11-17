@@ -44,7 +44,17 @@ def target_australia_proxy():
     return os.environ.get("TARGET_AUSTRALIA_PROXY") or None
 
 
-def target_australia_fallback_proxy():
+def target_australia_fallback_proxy(*args, **kwargs):
     """The proxy new sessions use for TARGET_AUSTRALIA_BLOCK_COOLDOWN seconds
     after a block (None = stay direct)."""
     return os.environ.get("TARGET_AUSTRALIA_FALLBACK_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def gateway_exit(exit=None):
+    return None
+
+
+def target_australia_fallback_exits():
+    return ()
+

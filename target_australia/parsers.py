@@ -36,7 +36,7 @@ store-finder pages, a store page, the /brands page and every sitemap (the
 product and category sitemaps truncated to their first entries).
 """
 import html as html_lib
-import json
+import fastjson
 import re
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -45,6 +45,8 @@ from bs4 import BeautifulSoup
 
 from target_australia import refs
 from target_australia.refs import SITE, absolute
+from scraper_utils.text import trimmed as _str
+from scraper_utils.values import bool_or_none as _bool
 
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -80,26 +82,6 @@ def _num(value):
 def _int(value):
     number = _num(value)
     return int(number) if isinstance(number, (int, float)) else None
-
-
-def _str(value):
-    """Non-empty stripped string or None."""
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _bool(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in ("true", "yes", "1"):
-            return True
-        if low in ("false", "no", "0"):
-            return False
-    return None
 
 
 def _date_from_epoch(value):
@@ -180,7 +162,7 @@ def next_data(html):
     if not match:
         return None
     try:
-        return json.loads(match.group(1))
+        return fastjson.loads(match.group(1))
     except ValueError:
         return None
 
@@ -1012,7 +994,7 @@ def _coordinates(html):
     if not match:
         return {}, {}
     try:
-        blob = json.loads(match.group(1))
+        blob = fastjson.loads(match.group(1))
     except ValueError:
         return {}, {}
     out = {}

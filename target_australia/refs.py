@@ -30,9 +30,11 @@ ASSETS = "https://assets.target.com.au"
 ALL_PRODUCTS = "AP01"   # the root group of the search engine's category tree
 
 # SKU 63681024, colour variant 1521109_white, base W1521109 / P73493297, and
-# the alphanumeric bases listings carry for own-brand apparel (W220MILAHRFL1)
+# the alphanumeric bases listings carry for own-brand lines (W220MILAHRFL1,
+# Wgacbt, WSENNABATHTOWELS)
 PRODUCT_CODE_RE = re.compile(
-    r"^(?:[WP]?\d{5,12}[A-Z]{0,3}|[WP](?=[A-Z0-9]*\d)[A-Z0-9]{5,20})(?:_[A-Za-z0-9-]{1,40})?$", re.I)
+    r"^(?:[WP]?\d{5,12}[A-Z]{0,3}|[WP][A-Z0-9]{3,30})(?:_[A-Za-z0-9-]{1,40})?$", re.I)
+_NUMERIC_CODE_RE = re.compile(r"^[WP]?\d{5,12}[A-Z]{0,3}$", re.I)
 CATEGORY_CODE_RE = re.compile(r"^(?:W\d{4,12}|AP01)$", re.I)
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 STORE_NUMBER_RE = re.compile(r"^\d{3,6}$")
@@ -82,9 +84,12 @@ def resolve_product(value):
 
 
 def _canonical_product_code(code):
-    """W/P prefix upper-cased, the colour suffix kept as the site spells it."""
+    """W/P prefix upper-cased, the colour suffix kept as the site spells it.
+    An alphanumeric base keeps its own case after the prefix: the site's /p/
+    route is case-sensitive for those (/p/Wgacbt, never /p/WGACBT)."""
     head, sep, colour = code.partition("_")
-    return head.upper() + sep + colour
+    head = head.upper() if _NUMERIC_CODE_RE.match(head) else head[0].upper() + head[1:]
+    return head + sep + colour
 
 
 def resolve_products(value, max_items):
